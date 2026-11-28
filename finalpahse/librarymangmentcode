@@ -1,0 +1,518 @@
+package main
+
+import (
+	"bufio"
+	"database/sql"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Constants
+const (
+	loanDays   = 14
+	finePerDay = 5.0
+	dateLayout = "2006-01-02"
+)
+
+// Application Structure
+type App struct {
+	db *sql.DB
+	in *bufio.Reader
+}
+
+// Main Function
+func main() {
+	db, err := sql.Open("sqlite", "library.db")
+	if err != nil {
+		fmt.Println("Database error:", err)
+		return
+	}
+	defer db.Close()
+
+	db.SetMaxOpenConns(1)
+
+	if err = initDB(db); err != nil {
+		fmt.Println("Database setup error:", err)
+		return
+	}
+
+	a := &App{
+		db: db,
+		in: bufio.NewReader(os.Stdin),
+	}
+
+	for {
+		fmt.Println("\n===== LIBRARY MANAGEMENT SYSTEM =====")
+		fmt.Println("1 Add Book")
+		fmt.Println("2 View Books")
+		fmt.Println("3 Update Book")
+		fmt.Println("4 Delete Book")
+		fmt.Println("5 Add Member")
+		fmt.Println("6 Search Members")
+		fmt.Println("7 Issue Book")
+		fmt.Println("8 Return Book")
+		fmt.Println("9 Available Books")
+		fmt.Println("10 Overdue Books")
+		fmt.Println("0 Exit")
+
+		switch a.ask("Enter choice: ") {
+		case "1":
+			a.addBook()
+		case "2":
+			a.viewBooks("SELECT id,title,author,total_copies,available_copies FROM books ORDER BY id")
+		case "3":
+			a.updateBook()
+		case "4":
+			a.deleteBook()
+		case "5":
+			a.addMember()
+		case "6":
+			a.searchMembers()
+		case "7":
+			a.issueBook()
+		case "8":
+			a.returnBook()
+		case "9":
+			a.viewBooks("SELECT id,title,author,total_copies,available_copies FROM books WHERE available_copies>0 ORDER BY id")
+		case "10":
+			a.overdueBooks()
+		case "0":
+			fmt.Println("Goodbye.")
+			return
+		default:
+			fmt.Println("Invalid menu choice.")
+		}
+	}
+}
+
+// Database Initialization
+func initDB(db *sql.DB) error {
+	_, err := db.Exec(`
+		PRAGMA foreign_keys=ON;
+
+		CREATE TABLE IF NOT EXISTS books (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			title TEXT NOT NULL,
+			author TEXT NOT NULL,
+			total_copies INTEGER NOT NULL CHECK(total_copies>=0),
+			available_copies INTEGER NOT NULL CHECK(available_copies>=0)
+		);
+
+		CREATE TABLE IF NOT EXISTS members (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			email TEXT NOT NULL UNIQUE
+		);
+
+		CREATE TABLE IF NOT EXISTS issues (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			book_id INTEGER NOT NULL,
+			member_id INTEGER NOT NULL,
+			issue_date TEXT NOT NULL,
+			due_date TEXT NOT NULL,
+			return_date TEXT,
+			FOREIGN KEY(book_id) REFERENCES books(id),
+			FOREIGN KEY(member_id) REFERENCES members(id)
+		);
+	`)
+	return err
+}
+
+// Input and Validation Functions
+func (a *App) ask(s string) string {
+	fmt.Print(s)
+	v, _ := a.in.ReadString('\n')
+	return strings.TrimSpace(v)
+}
+
+func positive(s, field string) (int, error) {
+	n, e := strconv.Atoi(s)
+	if e != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a positive number", field)
+	}
+	return n, nil
+}
+
+// Add Book
+func (a *App) addBook() {
+	t := a.ask("Title: ")
+	au := a.ask("Author: ")
+	n, e := positive(a.ask("Copies: "), "Copies")
+
+	if e != nil || t == "" || au == "" {
+		fmt.Println("Enter valid book details.")
+		return
+	}
+
+	r, e := a.db.Exec(
+		"INSERT INTO books(title,author,total_copies,available_copies) VALUES(?,?,?,?)",
+		t, au, n, n,
+	)
+
+	if e != nil {
+		fmt.Println("Add failed:", e)
+		return
+	}
+
+	id, _ := r.LastInsertId()
+	fmt.Println("Book added. ID:", id)
+}
+
+// View Books
+func (a *App) viewBooks(q string) {
+	rows, e := a.db.Query(q)
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+	defer rows.Close()
+
+	fmt.Println("ID | TITLE | AUTHOR | TOTAL | AVAILABLE")
+	found := false
+
+	for rows.Next() {
+		var id, total, avail int
+		var t, au string
+
+		if rows.Scan(&id, &t, &au, &total, &avail) == nil {
+			fmt.Printf("%d | %s | %s | %d | %d\n",
+				id, t, au, total, avail)
+			found = true
+		}
+	}
+
+	if !found {
+		fmt.Println("No books found.")
+	}
+}
+
+// Update Book
+func (a *App) updateBook() {
+	id, e := positive(a.ask("Book ID: "), "Book ID")
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	t := a.ask("New title: ")
+	au := a.ask("New author: ")
+	n, e := positive(a.ask("New total copies: "), "Copies")
+
+	if e != nil || t == "" || au == "" {
+		fmt.Println("Invalid details.")
+		return
+	}
+
+	var issued int
+	e = a.db.QueryRow(
+		"SELECT total_copies-available_copies FROM books WHERE id=?",
+		id,
+	).Scan(&issued)
+
+	if e != nil {
+		fmt.Println("Book not found.")
+		return
+	}
+
+	if n < issued {
+		fmt.Println("Total copies cannot be less than copies currently issued.")
+		return
+	}
+
+	_, e = a.db.Exec(
+		"UPDATE books SET title=?,author=?,total_copies=?,available_copies=? WHERE id=?",
+		t, au, n, n-issued, id,
+	)
+
+	if e != nil {
+		fmt.Println("Update failed:", e)
+	} else {
+		fmt.Println("Book updated.")
+	}
+}
+
+// Delete Book
+func (a *App) deleteBook() {
+	id, e := positive(a.ask("Book ID: "), "Book ID")
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	var count int
+	e = a.db.QueryRow(
+		"SELECT COUNT(*) FROM issues WHERE book_id=? AND return_date IS NULL",
+		id,
+	).Scan(&count)
+
+	if e != nil || count > 0 {
+		fmt.Println("Cannot delete a book with an active issue.")
+		return
+	}
+
+	r, e := a.db.Exec("DELETE FROM books WHERE id=?", id)
+	if e != nil {
+		fmt.Println("Delete failed:", e)
+		return
+	}
+
+	n, _ := r.RowsAffected()
+
+	if n == 0 {
+		fmt.Println("Book not found.")
+	} else {
+		fmt.Println("Book deleted.")
+	}
+}
+
+// Add Member
+func (a *App) addMember() {
+	name := a.ask("Member name: ")
+	email := a.ask("Email: ")
+
+	if name == "" || !strings.Contains(email, "@") {
+		fmt.Println("Enter a name and valid email.")
+		return
+	}
+
+	r, e := a.db.Exec(
+		"INSERT INTO members(name,email) VALUES(?,?)",
+		name, email,
+	)
+
+	if e != nil {
+		fmt.Println("Member registration failed (email may already exist):", e)
+		return
+	}
+
+	id, _ := r.LastInsertId()
+	fmt.Println("Member added. ID:", id)
+}
+
+// Search Members
+func (a *App) searchMembers() {
+	q := a.ask("Member ID or name: ")
+
+	rows, e := a.db.Query(
+		"SELECT id,name,email FROM members WHERE CAST(id AS TEXT)=? OR name LIKE ?",
+		q, "%"+q+"%",
+	)
+
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+	defer rows.Close()
+
+	found := false
+
+	for rows.Next() {
+		var id int
+		var n, email string
+
+		if rows.Scan(&id, &n, &email) == nil {
+			fmt.Printf("%d | %s | %s\n", id, n, email)
+			found = true
+		}
+	}
+
+	if !found {
+		fmt.Println("No member found.")
+	}
+}
+
+// Issue Book
+func (a *App) issueBook() {
+	b, e := positive(a.ask("Book ID: "), "Book ID")
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	m, e := positive(a.ask("Member ID: "), "Member ID")
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	tx, e := a.db.Begin()
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+	defer tx.Rollback()
+
+	var copies, member int
+
+	if e = tx.QueryRow(
+		"SELECT available_copies FROM books WHERE id=?", b,
+	).Scan(&copies); e != nil {
+		fmt.Println("Book not found.")
+		return
+	}
+
+	if e = tx.QueryRow(
+		"SELECT COUNT(*) FROM members WHERE id=?", m,
+	).Scan(&member); e != nil || member == 0 {
+		fmt.Println("Member not found.")
+		return
+	}
+
+	if copies < 1 {
+		fmt.Println("No available copies.")
+		return
+	}
+
+	now := time.Now()
+	due := now.AddDate(0, 0, loanDays)
+
+	_, e = tx.Exec(
+		"INSERT INTO issues(book_id,member_id,issue_date,due_date) VALUES(?,?,?,?)",
+		b, m, now.Format(dateLayout), due.Format(dateLayout),
+	)
+
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	_, e = tx.Exec(
+		"UPDATE books SET available_copies=available_copies-1 WHERE id=?",
+		b,
+	)
+
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	if e = tx.Commit(); e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	fmt.Println("Book issued successfully.")
+	fmt.Println("Issue date:", now.Format(dateLayout),
+		"Due date:", due.Format(dateLayout))
+}
+
+// Return Book
+func (a *App) returnBook() {
+	b, e := positive(a.ask("Book ID: "), "Book ID")
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	m, e := positive(a.ask("Member ID: "), "Member ID")
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	var issue int
+	var dueText string
+
+	e = a.db.QueryRow(
+		"SELECT id,due_date FROM issues WHERE book_id=? AND member_id=? AND return_date IS NULL ORDER BY id LIMIT 1",
+		b, m,
+	).Scan(&issue, &dueText)
+
+	if e != nil {
+		fmt.Println("No active issue record found.")
+		return
+	}
+
+	due, e := time.Parse(dateLayout, dueText)
+	if e != nil {
+		fmt.Println("Invalid stored due date.")
+		return
+	}
+
+	now := time.Now()
+	today, _ := time.Parse(dateLayout, now.Format(dateLayout))
+
+	days := 0
+	if today.After(due) {
+		days = int(today.Sub(due).Hours() / 24)
+	}
+
+	fine := float64(days) * finePerDay
+
+	tx, e := a.db.Begin()
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+	defer tx.Rollback()
+
+	_, e = tx.Exec(
+		"UPDATE issues SET return_date=? WHERE id=?",
+		now.Format(dateLayout), issue,
+	)
+
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	_, e = tx.Exec(
+		"UPDATE books SET available_copies=available_copies+1 WHERE id=?",
+		b,
+	)
+
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	if e = tx.Commit(); e != nil {
+		fmt.Println(e)
+		return
+	}
+
+	fmt.Printf("Book returned. Overdue days: %d | Fine: Rs. %.2f\n",
+		days, fine)
+}
+
+// Display Overdue Books
+func (a *App) overdueBooks() {
+	rows, e := a.db.Query(`
+		SELECT issues.id, books.title, members.name, issues.due_date
+		FROM issues
+		JOIN books ON books.id = issues.book_id
+		JOIN members ON members.id = issues.member_id
+		WHERE issues.return_date IS NULL
+		AND issues.due_date < ?
+		ORDER BY issues.due_date
+	`, time.Now().Format(dateLayout))
+
+	if e != nil {
+		fmt.Println(e)
+		return
+	}
+	defer rows.Close()
+
+	found := false
+	fmt.Println("ISSUE ID | BOOK | MEMBER | DUE DATE")
+
+	for rows.Next() {
+		var id int
+		var title, name, due string
+
+		if rows.Scan(&id, &title, &name, &due) == nil {
+			fmt.Printf("%d | %s | %s | %s\n",
+				id, title, name, due)
+			found = true
+		}
+	}
+
+	if !found {
+		fmt.Println("No overdue books.")
+	}
+}
