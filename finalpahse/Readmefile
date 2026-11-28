@@ -1,0 +1,28 @@
+# Library Management System using Go
+
+Console-based library application using Go and SQLite.
+
+## Features
+- Add, view, update and delete books
+- Register and search members
+- Issue and return books
+- Fourteen-day loan period and Rs. 5 per overdue day
+- Available-book and overdue-book reports
+- Persistent records in `library.db`
+
+## Requirements
+Go 1.22 or later. An internet connection is needed the first time to download the SQLite driver.
+
+## Run
+Open this folder in a terminal and execute:
+```bash
+go mod tidy
+go run .
+```
+The program creates `library.db` automatically.
+
+## Database
+`books`, `members` and `issues` tables are created on first run.
+
+## Scope
+This is a single-computer command-line academic project. It does not currently provide a GUI, login system, barcode scanning or online services.
